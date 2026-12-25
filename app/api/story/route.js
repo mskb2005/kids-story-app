@@ -2,6 +2,34 @@
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const LANGUAGES = {
+  en: "English",
+  ta: "Tamil",
+  hi: "Hindi",
+  ml: "Malayalam",
+  te: "Telugu",
+  es: "Spanish",
+  fr: "French",
+  ar: "Arabic",
+};
+
+const PAGE_COUNTS = { short: 5, medium: 8, long: 12 };
+
+const AGE_RULES = {
+  "3-5": "children aged 3 to 5. Use very simple words. Each page has 1 or 2 very short sentences.",
+  "6-8": "children aged 6 to 8. Use simple words. Each page has 2 or 3 short sentences.",
+  "9-12": "children aged 9 to 12. Use richer words and more detail. Each page has 3 to 5 sentences.",
+};
+
+// Keep short text safe: no new lines, quotes or brackets.
+function clean(value, max = 40) {
+  return String(value || "")
+    .replace(/[\r\n\t{}<>"`\\]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
 export async function POST(request) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -18,13 +46,20 @@ export async function POST(request) {
     return Response.json({ error: "Bad request." }, { status: 400 });
   }
 
-  // Keep inputs short and simple.
-  const hero = String(body.hero || "").slice(0, 40);
-  const place = String(body.place || "").slice(0, 40);
-  const mood = String(body.mood || "").slice(0, 40);
+  const hero = clean(body.hero);
+  const place = clean(body.place);
+  const mood = clean(body.mood);
+  const name = clean(body.name, 20);
+  const lesson = clean(body.lesson);
   if (!hero || !place || !mood) {
     return Response.json({ error: "Please pick a hero, place and mood." }, { status: 400 });
   }
+
+  const langCode = LANGUAGES[body.language] ? body.language : "en";
+  const language = LANGUAGES[langCode];
+  const pageCount = PAGE_COUNTS[body.length] || 5;
+  const ageRule = AGE_RULES[body.age] || AGE_RULES["6-8"];
+  const wantsLesson = lesson && lesson.toLowerCase() !== "just for fun";
 
   // First choice model, then a backup if the first one is busy.
   // You can change them in .env.local with GEMINI_MODEL and GEMINI_FALLBACK_MODEL.
@@ -32,22 +67,29 @@ export async function POST(request) {
   const fallback = process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash";
   const models = [primary, fallback].filter((m, i, all) => m && all.indexOf(m) === i);
 
-  const prompt = `You are a gentle children's storyteller for ages 4 to 8.
-Safety rules: no violence, no scary or sad endings, no adult topics, no real people or brands. Always a happy, kind ending.
-Write a short story with these choices:
-- Hero: ${hero}
+  const prompt = `You are a gentle, creative children's storyteller. Write for ${ageRule}
+Safety rules: no violence, nothing scary, no sad endings, no adult topics, no real people, no brands. Always a happy, kind ending.
+
+Story choices:
+- Hero: a ${hero}${name ? ` called ${name}` : ""}
 - Place: ${place}
-- Mood: ${mood}
+- Mood: ${mood}${wantsLesson ? `\n- Gentle lesson to weave in naturally, without preaching: ${lesson}` : ""}
 
-Use very simple words and short sentences.
+Language rule: write the title and all page text in ${language}. Write "characterDescription" and every "imagePrompt" in English only.
+
+The story has exactly ${pageCount} pages with a clear beginning, middle and a happy ending. Every page moves the story forward.
+"characterDescription": one English sentence that says how the hero looks (colors, clothes). It is used in every picture so the hero looks the same.
+"imagePrompt": one short English sentence that says what the picture on that page shows. Do not put any text or words inside the picture.
+
 Return ONLY JSON in exactly this shape:
-{"title": "story title", "pages": [{"text": "2 or 3 short sentences", "imagePrompt": "a short picture description in soft watercolor children's book style"}]}
-Write exactly 5 pages.`;
+{"title": "story title", "characterDescription": "how the hero looks", "pages": [{"text": "page text", "imagePrompt": "what the picture shows"}]}`;
 
-  let res = null;
+  let story = null;
+  let lastProblem = "";
 
   for (const model of models) {
     for (let attempt = 0; attempt < 3; attempt++) {
+      let res = null;
       try {
         res = await fetch(
           `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
@@ -59,7 +101,10 @@ Write exactly 5 pages.`;
             },
             body: JSON.stringify({
               contents: [{ role: "user", parts: [{ text: prompt }] }],
-              generationConfig: { responseMimeType: "application/json" },
+              generationConfig: {
+                responseMimeType: "application/json",
+                maxOutputTokens: 12000,
+              },
             }),
           }
         );
@@ -67,10 +112,36 @@ Write exactly 5 pages.`;
         res = null;
       }
 
-      if (res && res.ok) break;
+      if (res && res.ok) {
+        try {
+          const data = await res.json();
+          let text = data.candidates[0].content.parts[0].text;
+          text = text.replace(/```json|```/g, "").trim();
+          const parsed = JSON.parse(text);
+          if (parsed.title && Array.isArray(parsed.pages) && parsed.pages.length > 0) {
+            story = {
+              title: String(parsed.title),
+              characterDescription: String(parsed.characterDescription || ""),
+              language: langCode,
+              pages: parsed.pages.slice(0, pageCount).map((p) => ({
+                text: String(p.text || ""),
+                imagePrompt: String(p.imagePrompt || ""),
+              })),
+            };
+            break;
+          }
+          lastProblem = "shape";
+        } catch (e) {
+          lastProblem = "parse";
+          console.error(`Could not read the story (${model}, try ${attempt + 1}):`, e.message);
+        }
+        await wait(1000);
+        continue;
+      }
 
       if (res) {
         const detail = await res.text();
+        lastProblem = String(res.status);
         console.error(`Gemini error (${model}, try ${attempt + 1}):`, res.status, detail);
       }
 
@@ -79,27 +150,16 @@ Write exactly 5 pages.`;
       if (!busy) break;
       await wait(2000 * (attempt + 1));
     }
-    if (res && res.ok) break;
+    if (story) break;
   }
 
-  if (!res || !res.ok) {
-    return Response.json(
-      { error: "The AI is busy right now. Please wait a minute and try again." },
-      { status: 502 }
-    );
+  if (!story) {
+    const message =
+      lastProblem === "parse" || lastProblem === "shape"
+        ? "The story came back broken. Please try again."
+        : "The AI is busy right now. Please wait a minute and try again.";
+    return Response.json({ error: message }, { status: 502 });
   }
 
-  try {
-    const data = await res.json();
-    let text = data.candidates[0].content.parts[0].text;
-    text = text.replace(/```json|```/g, "").trim();
-    const story = JSON.parse(text);
-    if (!story.title || !Array.isArray(story.pages) || story.pages.length === 0) {
-      throw new Error("Story shape is wrong");
-    }
-    return Response.json(story);
-  } catch (e) {
-    console.error("Parse error:", e);
-    return Response.json({ error: "The story came back broken. Please try again." }, { status: 502 });
-  }
+  return Response.json(story);
 }
